@@ -1,0 +1,277 @@
+;;; -*- Lisp -*-
+;;; tests.lisp - FiveAM tests for the Lisp vector store and the importer
+
+(in-package "VECTOR-DB")
+
+(fiveam:def-suite vector-db-suite :description "The vector store, its filters and the importer.")
+
+(fiveam:in-suite vector-db-suite)
+
+(defun call-with-test-vector-store (receiver)
+  "Calls RECEIVER with a LISP-VECTOR-STORE in a new temporary directory, deleted afterwards."
+  (let ((directory (uiop:ensure-directory-pathname
+                    (merge-pathnames (format nil "vector-db-test-~36R"
+                                             (random (expt 36 12) (make-random-state t)))
+                                     (uiop:default-temporary-directory)))))
+    (unwind-protect (funcall receiver (make-lisp-vector-store directory))
+      (ignore-errors
+       (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))
+
+(defmacro with-test-vector-store ((store) &body body)
+  "Evaluates BODY with STORE bound to an empty temporary LISP-VECTOR-STORE."
+  `(call-with-test-vector-store (lambda (,store) ,@body)))
+
+(defun reopen-vector-store (store)
+  "Returns a second store on the directory of STORE, as another process would have."
+  (make-lisp-vector-store (get-directory store)))
+
+(defun response-id (collection)
+  "Returns the id in the response alist COLLECTION."
+  (cdr (assoc :id collection)))
+
+(defun add-test-records (store)
+  "Creates the collection \"V_Diary\" in STORE with three records and returns its id."
+  (let ((id (response-id (ensure-collection store "V_Diary"))))
+    (store-add store id '("a" "b" "c")
+               :embeddings '((0.0 0.0) (1.0 0.0) (0.0 3.0))
+               :documents (list "Alpha" (format nil "Beta~%\"quoted\" \\ ~C" (code-char #x1F600)) "Gamma")
+               :metadatas '(((:entry--number . 1) (:tone . "calm"))
+                            ((:entry--number . 2) (:tone . "wry") (:date . 3.9912345678901d9))
+                            ((:entry--number . 3) (:flag . :false) (:gone . nil))))
+    id))
+
+(fiveam:test test-vector-store-collections
+  "Collections are created, found by name and id, listed, and deleted."
+  (with-test-vector-store (store)
+    (fiveam:is (store-alive? store))
+    (fiveam:is (null (store-list-collections store)))
+    (fiveam:is (null (store-get-collection store "V_Diary")))
+    (let ((created (store-create-collection store "V_Diary" :metadata '((:foo--bar . "x")))))
+      (fiveam:is (equal "V_Diary" (cdr (assoc :name created))))
+      (fiveam:is (equal '((:foo--bar . "x")) (cdr (assoc :metadata created))))
+      (fiveam:is (equal created (store-get-collection store "V_Diary")))
+      (fiveam:is (equal created (store-get-collection store (response-id created))))
+      (fiveam:is (equal created (store-create-collection store "V_Diary" :get-or-create t)))
+      (fiveam:is (equal (list created) (store-list-collections (reopen-vector-store store))))
+      (fiveam:is (eq :error (nth-value 1 (store-create-collection store "V_Diary"))))
+      (fiveam:is (eq t (store-delete-collection store "V_Diary")))
+      (fiveam:is (null (store-delete-collection store "V_Diary")))
+      (fiveam:is (null (store-list-collections store))))))
+
+(fiveam:test test-vector-store-records-survive-reopening
+  "Ids, documents, metadata and embeddings read back the same through a second store."
+  (with-test-vector-store (store)
+    (let* ((id (add-test-records store))
+           (records (store-get (reopen-vector-store store) id
+                               :include '("documents" "metadatas" "embeddings"))))
+      (fiveam:is (equal '("a" "b" "c") (cdr (assoc :ids records))))
+      (fiveam:is (string= (format nil "Beta~%\"quoted\" \\ ~C" (code-char #x1F600))
+                          (second (cdr (assoc :documents records)))))
+      (destructuring-bind (first second third) (cdr (assoc :metadatas records))
+        (fiveam:is (equal '((:entry--number . 1) (:tone . "calm")) first))
+        (fiveam:is (eql 3.9912345678901d9 (cdr (assoc :date second))))
+        ;; As CL-JSON decodes them: false is NIL, and ChromaDB does not keep nulls.
+        (fiveam:is (equal '((:entry--number . 3) (:flag . nil)) third)))
+      (fiveam:is (equalp '(#(0.0 0.0) #(1.0 0.0) #(0.0 3.0)) (cdr (assoc :embeddings records)))))))
+
+(fiveam:test test-vector-store-query-ranks-by-distance
+  "A query returns the nearest records first, with one list per query."
+  (with-test-vector-store (store)
+    (let* ((id (add-test-records store))
+           (response (store-query store id '((0.9 0.0) (0.0 2.0)) :n-results 2)))
+      (fiveam:is (equal '(("b" "a") ("c" "a")) (cdr (assoc :ids response))))
+      (fiveam:is (every (lambda (expected actual) (< (abs (- expected actual)) 1e-6))
+                        '(0.01 0.81) (first (cdr (assoc :distances response)))))
+      (fiveam:is (equal "Alpha" (second (first (cdr (assoc :documents response))))))
+      (fiveam:is (equal '(("c"))
+                        (cdr (assoc :ids (store-query store id '((0.9 0.0)) :n-results 5
+                                                      :where '((:entry--number . (("$gt" . 2)))))))))
+      (fiveam:is (eq :error (nth-value 1 (store-query store id '((1.0 2.0 3.0)))))))))
+
+(fiveam:test test-vector-store-query-of-empty-collection
+  "Querying a collection without records gives no results and no error."
+  (with-test-vector-store (store)
+    (let ((response (store-query store (response-id (ensure-collection store "V_Memory")) '((1.0)))))
+      (fiveam:is (equal '(nil) (cdr (assoc :ids response)))))))
+
+(fiveam:test test-vector-store-distance-spaces
+  "The collection metadata selects cosine distance and inner product."
+  (with-test-vector-store (store)
+    (flet ((distances (space)
+             (let ((id (response-id (store-create-collection
+                                     store space :metadata `(("hnsw:space" . ,space))))))
+               (store-add store id '("same" "right") :embeddings '((2.0 0.0) (0.0 2.0)))
+               (first (cdr (assoc :distances (store-query store id '((3.0 0.0)))))))))
+      (fiveam:is (equalp '(0.0 1.0) (distances "cosine")))
+      (fiveam:is (equalp '(-5.0 1.0) (distances "ip")))
+      (fiveam:is (eq :error (nth-value 1 (store-create-collection
+                                          store "x" :metadata '(("hnsw:space" . "taxi")))))))))
+
+(fiveam:test test-vector-store-add-skips-existing-ids
+  "Adding an id again changes nothing, as in ChromaDB."
+  (with-test-vector-store (store)
+    (let ((id (add-test-records store)))
+      (store-add store id '("a" "d" "d") :embeddings '((9.0 9.0) (4.0 4.0) (5.0 5.0))
+                                         :documents '("New" "Delta" "Again"))
+      (fiveam:is (= 4 (store-count store id)))
+      (fiveam:is (equal '("Alpha" "Delta")
+                        (cdr (assoc :documents (store-get store id :ids '("d" "a")))))))))
+
+(fiveam:test test-vector-store-rejects-bad-additions
+  "A wrong dimension, a length mismatch or a nested metadata value adds nothing."
+  (with-test-vector-store (store)
+    (let ((id (add-test-records store)))
+      (flet ((rejected? (&rest arguments)
+               (eq :error (nth-value 1 (apply #'store-add store id arguments)))))
+        (fiveam:is (rejected? '("x") :embeddings '((1.0 2.0 3.0))))
+        (fiveam:is (rejected? '("x" "y") :embeddings '((1.0 2.0))))
+        (fiveam:is (rejected? '("x") :embeddings '((1.0 2.0)) :metadatas '(((:k . #(1 2)))))))
+      (fiveam:is (eq :error (nth-value 1 (store-add store "no such" '("x") :embeddings '((1.0))))))
+      (fiveam:is (= 3 (store-count store id))))))
+
+(fiveam:test test-vector-store-embeds-documents
+  "Documents without embeddings go through *EMBEDDING-FUNCTION*, and are refused and logged without one."
+  (with-test-vector-store (store)
+    (let ((id (response-id (ensure-collection store "V_Diary")))
+          (logged '()))
+      (let ((*embedding-function* (lambda (document) (list (length document) 1))))
+        (store-add store id '("a") :documents '("Alpha")))
+      (fiveam:is (equalp '(#(5.0 1.0))
+                         (cdr (assoc :embeddings (store-get store id :include '("embeddings"))))))
+      (let ((*embedding-function* nil)
+            (*log-function* (lambda (message context) (push (cons message context) logged))))
+        (fiveam:is (eq :error (nth-value 1 (store-add store id '("b") :documents '("Beta"))))))
+      (fiveam:is (= 1 (store-count store id)))
+      (fiveam:is (equal "store-add" (cdr (assoc "operation" (rest (first logged))
+                                                :test #'string=)))))))
+
+(fiveam:test test-write-log-entry
+  "The default log function writes the message and each detail."
+  (fiveam:is (string= (format nil "[VECTOR-DB] Failed~%  operation: add~%  error: disk full~%")
+                      (let ((*error-output* (make-string-output-stream)))
+                        (write-log-entry "Failed" '(("operation" . "add") ("error" . "disk full")))
+                        (get-output-stream-string *error-output*)))))
+
+(fiveam:test test-vector-store-delete-records
+  "Deleted records are gone for every store on the directory, and the others keep their embeddings."
+  (with-test-vector-store (store)
+    (let ((id (add-test-records store))
+          (other (reopen-vector-store store)))
+      (fiveam:is (= 3 (store-count other id)))
+      (fiveam:is (equal '("b") (store-delete store id :where '((:tone . "wry")))))
+      (fiveam:is (eq :error (nth-value 1 (store-delete store id))))
+      (store-add other id '("b") :embeddings '((7.0 7.0)))
+      (fiveam:is (equal '("a" "c" "b") (cdr (assoc :ids (store-get store id)))))
+      (fiveam:is (equalp '(#(0.0 3.0) #(7.0 7.0))
+                         (cdr (assoc :embeddings (store-get store id :ids '("b" "c")
+                                                                     :include '("embeddings")))))))))
+
+(fiveam:test test-vector-store-ignores-uncommitted-tail
+  "What a writer left behind when it died before committing is neither read nor in the way."
+  (with-test-vector-store (store)
+    (let* ((id (add-test-records store))
+           (directory (merge-pathnames (format nil "~A/" id) (get-directory store))))
+      (mapc (lambda (name)
+              (with-open-file (stream (merge-pathnames name directory)
+                                      :direction :output :if-exists :append
+                                      :element-type '(unsigned-byte 8))
+                (write-sequence (make-array 500 :element-type '(unsigned-byte 8)
+                                                :initial-element 40)
+                                stream)))
+            '("records.log" "vectors.f32"))
+      (let ((other (reopen-vector-store store)))
+        (fiveam:is (= 3 (store-count other id)))
+        (store-add other id '("d") :embeddings '((4.0 5.0)) :documents '("Delta")))
+      (fiveam:is (equalp '(#(4.0 5.0))
+                         (cdr (assoc :embeddings
+                                     (store-get (reopen-vector-store store) id
+                                                :ids '("d") :include '("embeddings")))))))))
+
+(fiveam:test test-vector-store-scans-across-buffers
+  "A scan longer than its buffer, with gaps, finds every row."
+  (with-test-vector-store (store)
+    (let* ((id (response-id (ensure-collection store "big")))
+           (dimension 1000)
+           (count 700)
+           (names (mapcar #'princ-to-string (iota count))))
+      (store-add store id names
+                 :embeddings (mapcar (lambda (n) (make-array dimension :initial-element n))
+                                     (iota count)))
+      (store-delete store id :ids (subseq names 100 600))
+      (fiveam:is (equal '(("650" "649" "651"))
+                        (cdr (assoc :ids (store-query store id
+                                                      (list (make-array dimension
+                                                                        :initial-element 649.9))
+                                                      :n-results 3)))))
+      (fiveam:is (= 200 (length (first (cdr (assoc :ids (store-query
+                                                         store id
+                                                         (list (make-array dimension
+                                                                           :initial-element 0))
+                                                         :n-results 1000))))))))))
+
+(fiveam:test test-vector-store-concurrent-writers
+  "Threads writing through separate stores on one directory lose nothing."
+  (with-test-vector-store (store)
+    (let* ((id (response-id (ensure-collection store "shared")))
+           (threads (mapcar
+                     (lambda (writer)
+                       (let ((own-store (reopen-vector-store store)))
+                         (sb-thread:make-thread
+                          (lambda ()
+                            (mapc (lambda (n)
+                                    (store-add own-store id (list (format nil "~D-~D" writer n))
+                                               :embeddings (list (list writer n))))
+                                  (iota 20))))))
+                     (iota 4))))
+      (mapc #'sb-thread:join-thread threads)
+      (let ((records (store-get store id :include '("embeddings"))))
+        (fiveam:is (= 80 (length (cdr (assoc :ids records)))))
+        (fiveam:is (every (lambda (name embedding)
+                            (string= name (format nil "~D-~D" (round (aref embedding 0))
+                                                  (round (aref embedding 1)))))
+                          (cdr (assoc :ids records))
+                          (cdr (assoc :embeddings records))))))))
+
+(fiveam:test test-metadata-filter-language
+  "The where filters select what ChromaDB's do."
+  (let ((metadata '(("entity" . "V") ("number" . 5) ("flag" . t))))
+    (flet ((matches? (where) (and (funcall (compile-metadata-filter where) metadata) t)))
+      (fiveam:is (matches? nil))
+      (fiveam:is (matches? '((:entity . "V"))))
+      (fiveam:is (not (matches? '((:entity . "W")))))
+      (fiveam:is (matches? '((:flag . t))))
+      (fiveam:is (matches? '((:number . (("$gte" . 5) ("$lt" . 6))))))
+      (fiveam:is (not (matches? '((:entity . (("$gt" . 5)))))))
+      (fiveam:is (matches? '((:absent . (("$ne" . 1))))))
+      (fiveam:is (matches? '((:entity . (("$in" . ("U" "V")))))))
+      (fiveam:is (not (matches? '((:entity . (("$nin" . #("U" "V"))))))))
+      (fiveam:is (matches? '(("$or" . (((:entity . "W")) ((:number . 5)))))))
+      (fiveam:is (not (matches? '(("$and" . (((:entity . "W")) ((:number . 5))))))))
+      (fiveam:signals vector-store-error (matches? '((:entity . (("$like" . "V")))))))))
+
+(fiveam:test test-document-filter-language
+  "The where-document filters select what ChromaDB's do."
+  (flet ((matches? (filter) (and (funcall (compile-document-filter filter) "Common Lisp") t)))
+    (fiveam:is (matches? '(("$contains" . "Lisp"))))
+    (fiveam:is (matches? '(("$not_contains" . "Python"))))
+    (fiveam:is (matches? '(("$regex" . "^C.*p$"))))
+    (fiveam:is (not (matches? '(("$and" . ((("$contains" . "Lisp")) (("$contains" . "x"))))))))
+    (fiveam:is (not (funcall (compile-document-filter '(("$contains" . "x"))) nil)))))
+
+(fiveam:test test-import-vector-store
+  "An import copies everything, and repeating it copies only what is new."
+  (with-test-vector-store (source)
+    (with-test-vector-store (target)
+      (let ((id (add-test-records source))
+            (stream (make-broadcast-stream)))
+        (ensure-collection source "Empty")
+        (fiveam:is (= 3 (import-vector-store! source target :batch-size 2 :stream stream)))
+        (store-add source id '("d") :embeddings '((4.0 4.0)))
+        (fiveam:is (= 1 (import-vector-store! source target :stream stream)))
+        (fiveam:is (equal '("Empty" "V_Diary")
+                          (mapcar (lambda (collection) (cdr (assoc :name collection)))
+                                  (store-list-collections target))))
+        (flet ((contents (store)
+                 (store-get store "V_Diary" :include '("documents" "metadatas" "embeddings"))))
+          (let ((*metadata-false-value* :false))
+            (fiveam:is (equalp (contents source) (contents target)))))))))
