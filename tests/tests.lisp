@@ -279,6 +279,35 @@ nothing in them is shared with the caller."
           (fiveam:is (agree?))
           (fiveam:is (equal '("b" "c" "a" "e") (cdr (assoc :ids (contents store))))))))))
 
+(fiveam:test test-vector-store-compact-strings
+  "ASCII documents are kept as base strings, by the writer and by readers, and others as they are.
+Filters, ids and rewriting treat both alike."
+  (with-test-vector-store (store)
+    (let* ((id (response-id (ensure-collection store "strings")))
+           (ascii (format nil "Plain \"text\" \\ with~%~C and ~C" (code-char 0) (code-char 127)))
+           (accented (format nil "Plain caf~C ~C" (code-char #xE9) (code-char #x1F600))))
+      (store-add store id '("a" "b") :embeddings '((1.0) (2.0)) :documents (list ascii accented)
+                                     :metadatas '(((:tone . "calm")) ((:tone . "calm"))))
+      (mapc (lambda (store)
+              (destructuring-bind (first second) (cdr (assoc :documents (store-get store id)))
+                (fiveam:is (typep first 'simple-base-string))
+                (fiveam:is (string= ascii first))
+                (fiveam:is (string= accented second)))
+              (flet ((ids (&rest arguments)
+                       (cdr (assoc :ids (apply #'store-get store id arguments)))))
+                (fiveam:is (equal '("a" "b") (ids :where '((:tone . "calm")))))
+                (fiveam:is (equal '("a" "b") (ids :where-document '(("$regex" . "^Pl.in ")))))
+                (fiveam:is (equal '("a") (ids :where-document '(("$contains" . "text")))))
+                (fiveam:is (equal '("b") (ids :ids (list (coerce "b" 'simple-base-string)))))))
+            (list store (reopen-vector-store store)))
+      ;; What a store returned can be stored again.
+      (let ((records (store-get store id)))
+        (store-delete store id :ids '("a" "b"))
+        (store-add store id (cdr (assoc :ids records)) :embeddings '((1.0) (2.0))
+                                                       :documents (cdr (assoc :documents records))
+                                                       :metadatas (cdr (assoc :metadatas records)))
+        (fiveam:is (equalp records (store-get (reopen-vector-store store) id)))))))
+
 (fiveam:test test-vector-store-ignores-uncommitted-tail
   "What a writer left behind when it died before committing is neither read nor in the way."
   (with-test-vector-store (store)

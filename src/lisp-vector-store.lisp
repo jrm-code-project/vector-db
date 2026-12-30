@@ -79,10 +79,18 @@ No write holds the lock for anything near this long.")
 
 ;;; --- S-expressions on disk ---
 
+(defvar *store-readtable*
+  (let ((readtable (copy-readtable nil)))
+    (setf (sb-ext:readtable-base-char-preference readtable) :both)
+    readtable)
+  "The standard readtable, except that strings of ASCII characters are read as base strings. SBCL
+keeps those at one octet per character, and other strings at four.")
+
 (defun call-with-store-syntax (thunk)
   "Calls THUNK with the reader and printer set up for the s-expressions of a store."
   (with-standard-io-syntax
     (let ((*read-eval* nil)
+          (*readtable* *store-readtable*)
           ;; Readable printing would write base strings in #. syntax.
           (*print-readably* nil))
       (funcall thunk))))
