@@ -355,23 +355,78 @@ none yet."
 
 (defmacro define-row-kernel (name documentation (query-element row-element) term)
   "Defines NAME as a function of a query embedding, OCTETS and an offset into them, which sums TERM
-over the elements of the query and of the row that starts at the offset."
-  `(defun ,name (query octets offset)
-     ,documentation
-     (declare (type embedding-vector query)
-              (type octet-vector octets)
-              (type (unsigned-byte 32) offset)
-              (optimize (speed 3) (safety 0) (debug 0)))
-     (sb-sys:with-pinned-objects (octets)
-       (cl:let ((sap (sb-sys:vector-sap octets))
-                (sum 0d0))
-         (declare (type double-float sum))
-         (dotimes (index (length query) sum)
-           (cl:let ((,query-element (aref query index))
-                    (,row-element (sb-sys:sap-ref-single
-                                   sap (the (unsigned-byte 32) (+ offset (* 4 index))))))
-             (declare (ignorable ,query-element))
-             (incf sum (coerce (the single-float ,term) 'double-float))))))))
+over the elements of the query and of the row that starts at the offset. TERM may use only -, * and
+CL:LET. NAME calls one of two functions that it also defines: NAME/AVX, which takes sixteen elements
+at a time, where the processor can run it, and otherwise NAME/SCALAR. Their results differ slightly,
+because NAME/AVX adds single floats."
+  (let ((scalar-name (symbolicate name '/scalar))
+        (avx-name (symbolicate name '/avx)))
+    `(progn
+       (defun ,scalar-name (query octets offset)
+         ,documentation
+         (declare (type embedding-vector query)
+                  (type octet-vector octets)
+                  (type (unsigned-byte 32) offset)
+                  (optimize (speed 3) (safety 0) (debug 0)))
+         (sb-sys:with-pinned-objects (octets)
+           (cl:let ((sap (sb-sys:vector-sap octets))
+                    (sum 0d0))
+             (declare (type double-float sum))
+             (dotimes (index (length query) sum)
+               (cl:let ((,query-element (aref query index))
+                        (,row-element (sb-sys:sap-ref-single
+                                       sap (the (unsigned-byte 32) (+ offset (* 4 index))))))
+                 (declare (ignorable ,query-element))
+                 (incf sum (coerce (the single-float ,term) 'double-float)))))))
+       #+x86-64
+       (defun ,avx-name (query octets offset)
+         ,documentation
+         (declare (type embedding-vector query)
+                  (type octet-vector octets)
+                  (type (unsigned-byte 32) offset)
+                  (optimize (speed 3) (safety 0) (debug 0)))
+         (sb-sys:with-pinned-objects (query octets)
+           (cl:let* ((query-sap (sb-sys:vector-sap query))
+                     (row-sap (sb-sys:sap+ (sb-sys:vector-sap octets) offset))
+                     (size (length query))
+                     (vector-size (logandc2 size 15))
+                     (low-sums (sb-simd-avx:f32.8 0))
+                     (high-sums (sb-simd-avx:f32.8 0)))
+             (declare (type (unsigned-byte 32) size vector-size)
+                      (type sb-simd-avx:f32.8 low-sums high-sums))
+             (flet ((vector-term (index)
+                      ;; F32.8-SAP-REF counts in elements, and SAP-REF-SINGLE in octets.
+                      (declare (type (unsigned-byte 32) index))
+                      (cl:let ((,query-element (sb-simd-avx:f32.8-sap-ref query-sap index))
+                               (,row-element (sb-simd-avx:f32.8-sap-ref row-sap index)))
+                        (declare (ignorable ,query-element))
+                        ,(sublis '((- . sb-simd-avx:f32.8-) (* . sb-simd-avx:f32.8*)) term)))
+                    (scalar-term (index)
+                      (declare (type (unsigned-byte 32) index))
+                      (cl:let ((,query-element (sb-sys:sap-ref-single query-sap (* 4 index)))
+                               (,row-element (sb-sys:sap-ref-single row-sap (* 4 index))))
+                        (declare (ignorable ,query-element))
+                        ,term)))
+               (declare (inline vector-term scalar-term))
+               (do ((index 0 (+ index 16)))
+                   ((>= index vector-size))
+                 (declare (type (unsigned-byte 32) index))
+                 (setf low-sums (sb-simd-avx:f32.8+ low-sums (vector-term index))
+                       high-sums (sb-simd-avx:f32.8+ high-sums (vector-term (+ index 8)))))
+               (cl:let ((sum (coerce (sb-simd-avx:f32.8-horizontal+
+                                      (sb-simd-avx:f32.8+ low-sums high-sums))
+                                     'double-float)))
+                 (declare (type double-float sum))
+                 (do ((index vector-size (1+ index)))
+                     ((>= index size) sum)
+                   (declare (type (unsigned-byte 32) index))
+                   (incf sum (coerce (scalar-term index) 'double-float))))))))
+       (defun ,name (query octets offset)
+         ,documentation
+         #+x86-64 (sb-simd:instruction-set-case
+                    (:avx (,avx-name query octets offset))
+                    (:sse2 (,scalar-name query octets offset)))
+         #-x86-64 (,scalar-name query octets offset)))))
 
 (define-row-kernel row-squared-distance
   "Returns the squared Euclidean distance between QUERY and a row of vectors.f32."

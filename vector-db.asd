@@ -4,7 +4,8 @@
   :description "A persistent vector database in Common Lisp, with ChromaDB's filters and result shapes"
   :author "Joe Marshall <eval.apply@gmail.com>"
   :license "MIT"
-  :depends-on ("alexandria" "cl-json" "cl-ppcre" "fold" "named-let" "uiop")
+  :depends-on ("alexandria" "cl-json" "cl-ppcre" "fold" "named-let" "uiop"
+               (:feature :x86-64 (:require "sb-simd")))
   :in-order-to ((test-op (test-op "vector-db/tests")))
   :components
   ((:module "src"

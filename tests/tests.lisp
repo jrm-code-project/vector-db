@@ -107,6 +107,31 @@
       (fiveam:is (eq :error (nth-value 1 (store-create-collection
                                           store "x" :metadata '(("hnsw:space" . "taxi")))))))))
 
+(fiveam:test test-row-kernels
+  "Every version of the distance kernels computes the right sum, whatever the dimension and offset."
+  (flet ((test-kernel (term &rest kernels)
+           (fiveam:is
+            (every (lambda (dimension)
+                     (let* ((query (coerce-embedding (mapcar (lambda (n) (- (mod (* 7 n) 11) 5))
+                                                             (iota dimension))))
+                            (row (coerce-embedding (mapcar (lambda (n) (- (mod (* 5 n) 13) 6))
+                                                           (iota dimension))))
+                            ;; The row between two others, which must not be counted.
+                            (other (make-array dimension :element-type 'single-float
+                                                         :initial-element 1000.0))
+                            (octets (embeddings->octets (list other row other)))
+                            (expected (fold-left #'+ 0 (map 'list term query row))))
+                       ;; All sums are of small integers, and so exact.
+                       (every (lambda (kernel)
+                                (= expected (funcall kernel query octets (* 4 dimension))))
+                              kernels)))
+                   (append (iota 70 :start 1) '(768 3072))))))
+    (test-kernel (lambda (left right) (expt (- left right) 2))
+                 #'row-squared-distance #'row-squared-distance/scalar)
+    (test-kernel #'* #'row-dot-product #'row-dot-product/scalar)
+    (test-kernel (lambda (left right) (declare (ignore left)) (* right right))
+                 #'row-squared-norm #'row-squared-norm/scalar)))
+
 (fiveam:test test-vector-store-add-skips-existing-ids
   "Adding an id again changes nothing, as in ChromaDB."
   (with-test-vector-store (store)
