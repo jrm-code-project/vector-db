@@ -88,6 +88,39 @@
                                                       :where '((:entry--number . (("$gt" . 2)))))))))
       (fiveam:is (eq :error (nth-value 1 (store-query store id '((1.0 2.0 3.0)))))))))
 
+(fiveam:test test-vector-store-query-batches
+  "Several queries at once get what each would get alone, in every space, across buffers and gaps."
+  (with-test-vector-store (store)
+    (let* ((dimension 1000)
+           (names (mapcar #'princ-to-string (iota 600)))
+           (include '("documents" "metadatas" "distances" "embeddings"))
+           (fields '(:ids :embeddings :documents :metadatas :distances)))
+      (flet ((embedding (seed)
+               (let ((embedding (make-array dimension :element-type 'single-float)))
+                 (dotimes (index dimension embedding)
+                   (setf (aref embedding index)
+                         (float (- (mod (* (+ seed 3) (+ index 7) (+ index seed)) 101) 50)))))))
+        (mapc (lambda (space)
+                (let ((id (response-id (store-create-collection
+                                        store space :metadata `(("hnsw:space" . ,space)))))
+                      (queries (mapcar #'embedding '(1000 2000 5 3000))))
+                  (store-add store id names :documents names
+                                            :embeddings (mapcar #'embedding (iota 600)))
+                  (store-delete store id :ids (subseq names 100 200))
+                  (let ((together (store-query store id queries :n-results 7 :include include))
+                        (alone (mapcar (lambda (query)
+                                         (store-query store id (list query) :n-results 7
+                                                                            :include include))
+                                       queries)))
+                    (fiveam:is (equal '(7 7 7 7) (mapcar #'length (cdr (assoc :ids together)))))
+                    (fiveam:is (every (lambda (field)
+                                        (equalp (cdr (assoc field together))
+                                                (mapcar (lambda (response)
+                                                          (first (cdr (assoc field response))))
+                                                        alone)))
+                                      fields)))))
+              '("l2" "cosine" "ip"))))))
+
 (fiveam:test test-vector-store-query-of-empty-collection
   "Querying a collection without records gives no results and no error."
   (with-test-vector-store (store)

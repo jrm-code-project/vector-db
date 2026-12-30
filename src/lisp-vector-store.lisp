@@ -563,18 +563,38 @@ list parallel to RECORDS. Fields that INCLUDE, a list of strings, does not name 
                  (mapcar (compose #'metadata->response #'vector-record/metadata) records))
             (and (included? "embeddings") (read-record-embeddings collection records)))))
 
-(defun nearest-records (collection candidates query limit)
-  "Returns the LIMIT records among CANDIDATES, which are in order of their rows, that are nearest to
-the embedding QUERY, nearest first; and as a second value the list of their distances."
-  (let* ((distance (space-distance-function (metadata-space (get-metadata collection)) query))
-         (scored (stable-sort
-                  (map-record-rows (lambda (record octets offset)
-                                     (cons (coerce (funcall distance octets offset) 'single-float)
-                                           record))
-                                   collection candidates)
-                  #'< :key #'car))
-         (nearest (subseq scored 0 (min limit (length scored)))))
-    (values (mapcar #'cdr nearest) (mapcar #'car nearest))))
+(defun score-records (collection candidates queries)
+  "Returns, for each of the embeddings QUERIES, a vector of its distances from CANDIDATES, which are
+in order of their rows. The vectors are read once for all the queries."
+  (let ((space (metadata-space (get-metadata collection)))
+        (count (length candidates))
+        (position 0))
+    (declare (type (unsigned-byte 32) position))
+    (let ((distances (mapcar (curry #'space-distance-function space) queries))
+          (scores (mapcar (lambda (query)
+                            (declare (ignore query))
+                            (make-array count :element-type 'single-float))
+                          queries)))
+      (map-record-rows (lambda (record octets offset)
+                         (declare (ignore record))
+                         (mapc (lambda (distance query-scores)
+                                 (declare (type function distance)
+                                          (type embedding-vector query-scores))
+                                 (setf (aref query-scores position)
+                                       (coerce (funcall distance octets offset) 'single-float)))
+                               distances scores)
+                         (incf position))
+                       collection candidates)
+      scores)))
+
+(defun nearest-records (collection candidates queries limit)
+  "Returns, for each of the embeddings QUERIES, a list of the LIMIT records among CANDIDATES, which
+are in order of their rows, that are nearest to it: pairs of a distance and a record, nearest first."
+  (mapcar (lambda (query-scores)
+            (declare (type embedding-vector query-scores) (type list candidates))
+            (let ((scored (stable-sort (map 'list #'cons query-scores candidates) #'< :key #'car)))
+              (subseq scored 0 (min limit (length scored)))))
+          (score-records collection candidates queries)))
 
 ;;; --- Appending ---
 
@@ -754,13 +774,11 @@ write lock."
          (when candidates
            (check-embeddings collection queries))
          (let ((results
-                 (mapcar (lambda (query)
-                           (cl:multiple-value-bind (records distances)
-                               (nearest-records collection candidates query n-results)
-                             (cons distances
-                                   (multiple-value-list
-                                    (records->fields collection records include)))))
-                         queries)))
+                 (mapcar (lambda (nearest)
+                           (cons (mapcar #'car nearest)
+                                 (multiple-value-list
+                                  (records->fields collection (mapcar #'cdr nearest) include))))
+                         (nearest-records collection candidates queries n-results))))
            (flet ((field (selector name)
                     (and (find name include :test #'string=)
                          (mapcar selector results))))
