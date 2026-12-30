@@ -170,7 +170,7 @@ of equally near records those added first."
 
 (fiveam:test test-row-kernels
   "Every version of the distance kernels computes the right sum, whatever the dimension and offset."
-  (flet ((test-kernel (term &rest kernels)
+  (flet ((test-kernel (term kernel scalar-kernel)
            (fiveam:is
             (every (lambda (dimension)
                      (let* ((query (coerce-embedding (mapcar (lambda (n) (- (mod (* 7 n) 11) 5))
@@ -183,9 +183,9 @@ of equally near records those added first."
                             (octets (embeddings->octets (list other row other)))
                             (expected (fold-left #'+ 0 (map 'list term query row))))
                        ;; All sums are of small integers, and so exact.
-                       (every (lambda (kernel)
-                                (= expected (funcall kernel query octets (* 4 dimension))))
-                              kernels)))
+                       (= expected
+                          (funcall kernel (kernel-query query) octets (* 4 dimension))
+                          (funcall scalar-kernel query octets (* 4 dimension)))))
                    (append (iota 70 :start 1) '(768 3072))))))
     (test-kernel (lambda (left right) (expt (- left right) 2))
                  #'row-squared-distance #'row-squared-distance/scalar)

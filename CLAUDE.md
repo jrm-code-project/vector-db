@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-A persistent, serverless vector database in Common Lisp, factored out of [chatbot](https://github.com/jrm-code-project/chatbot). SBCL only (`sb-thread`, `sb-sys`, `sb-ext`). See `README.md` for the user-facing API.
+A persistent, serverless vector database in Common Lisp, factored out of [chatbot](https://github.com/jrm-code-project/chatbot). SBCL only (`sb-thread`, `sb-sys`, `sb-ext`), except that the `#+djos` branches let it run on DJOS, which has part of those packages: there the row kernels and writes to files are DJOS's own. See `README.md` for the user-facing API.
 
 ## Commands
 

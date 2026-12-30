@@ -81,7 +81,7 @@ No write holds the lock for anything near this long.")
 
 (defvar *store-readtable*
   (let ((readtable (copy-readtable nil)))
-    (setf (sb-ext:readtable-base-char-preference readtable) :both)
+    #-djos (setf (sb-ext:readtable-base-char-preference readtable) :both)
     readtable)
   "The standard readtable, except that strings of ASCII characters are read as base strings. SBCL
 keeps those at one octet per character, and other strings at four.")
@@ -165,7 +165,15 @@ log at once would take several times its size in memory."
   "Overwrites parts of the file PATH, creating it if need be. RANGES is a list of lists of a position
 and the octets to write there. Each is handed to the operating system before the next is written.
 They share one stream because Windows can take several milliseconds to open a file that was just
-written to."
+written to. A stream of DJOS's would read the whole file and store it whole when closed, so there each
+is written in place."
+  #+djos
+  (cl:let ((key (djos-system::file-key (merge-pathnames path))))
+    (mapc (lambda (range)
+            (destructuring-bind (start octets) range
+              (djos-system::file-write-range key start octets)))
+          ranges))
+  #-djos
   (with-open-file (stream path :direction :io :element-type '(unsigned-byte 8)
                                :if-exists :overwrite :if-does-not-exist :create)
     (mapc (lambda (range)
@@ -374,14 +382,22 @@ none yet."
         (setf (aref embedding index)
               (sb-sys:sap-ref-single (sb-sys:vector-sap octets) (+ offset (* 4 index))))))))
 
-(defmacro define-row-kernel (name documentation (query-element row-element) term)
+(defun kernel-query (query)
+  "Returns the EMBEDDING-VECTOR QUERY in the form in which the row kernels are fastest: on DJOS, whose
+vectors of single floats hold pointers, its octets; elsewhere QUERY itself."
+  #+djos (embeddings->octets (list query))
+  #-djos query)
+
+(defmacro define-row-kernel (name documentation (query-element row-element) term &optional djos-form)
   "Defines NAME as a function of a query embedding, OCTETS and an offset into them, which sums TERM
 over the elements of the query and of the row that starts at the offset. TERM may use only -, * and
-CL:LET. NAME calls one of two functions that it also defines: NAME/AVX, which takes sixteen elements
-at a time, where the processor can run it, and otherwise NAME/SCALAR. Their results differ slightly,
-because NAME/AVX adds single floats."
+CL:LET. NAME takes what KERNEL-QUERY returns, and calls one of two functions that it also defines:
+NAME/AVX, which takes sixteen elements at a time, where the processor can run it, and otherwise
+NAME/SCALAR. Their results differ slightly, because NAME/AVX adds single floats. On DJOS, NAME is
+DJOS-FORM instead, which computes the same sum from QUERY, OCTETS, OFFSET and COUNT, the dimension."
   (let ((scalar-name (symbolicate name '/scalar))
         (avx-name (symbolicate name '/avx)))
+    (declare (ignorable avx-name djos-form))
     `(progn
        (defun ,scalar-name (query octets offset)
          ,documentation
@@ -399,7 +415,7 @@ because NAME/AVX adds single floats."
                                        sap (the (unsigned-byte 32) (+ offset (* 4 index))))))
                  (declare (ignorable ,query-element))
                  (incf sum (coerce (the single-float ,term) 'double-float)))))))
-       #+x86-64
+       #+(and x86-64 (not djos))
        (defun ,avx-name (query octets offset)
          ,documentation
          (declare (type embedding-vector query)
@@ -444,33 +460,39 @@ because NAME/AVX adds single floats."
                    (incf sum (coerce (scalar-term index) 'double-float))))))))
        (defun ,name (query octets offset)
          ,documentation
-         #+x86-64 (sb-simd:instruction-set-case
-                    (:avx (,avx-name query octets offset))
-                    (:sse2 (,scalar-name query octets offset)))
-         #-x86-64 (,scalar-name query octets offset)))))
+         #+djos (cl:let ((count (floor (length query) 4))) ,djos-form)
+         #+(and x86-64 (not djos)) (sb-simd:instruction-set-case
+                                     (:avx (,avx-name query octets offset))
+                                     (:sse2 (,scalar-name query octets offset)))
+         #-(or djos x86-64) (,scalar-name query octets offset)))))
 
 (define-row-kernel row-squared-distance
   "Returns the squared Euclidean distance between QUERY and a row of vectors.f32."
-  (left right) (cl:let ((difference (- left right))) (* difference difference)))
+  (left right) (cl:let ((difference (- left right))) (* difference difference))
+  #+djos (djos-system::float-octets-squared-distance query 0 octets offset count))
 
 (define-row-kernel row-dot-product
   "Returns the dot product of QUERY and a row of vectors.f32."
-  (left right) (* left right))
+  (left right) (* left right)
+  #+djos (djos-system::float-octets-dot-product query 0 octets offset count))
 
 (define-row-kernel row-squared-norm
   "Returns the squared Euclidean norm of a row of vectors.f32 as long as QUERY."
-  (left right) (* right right))
+  (left right) (* right right)
+  #+djos (djos-system::float-octets-dot-product octets offset octets offset count))
 
 (defgeneric space-distance-function (space query)
   (:documentation "Returns a function of OCTETS and an offset that computes the distance, in the
 sense of SPACE, between the embedding QUERY and the row that starts at that offset.")
   (:method ((space (eql :l2)) query)
-    (curry #'row-squared-distance query))
+    (curry #'row-squared-distance (kernel-query query)))
   (:method ((space (eql :ip)) query)
-    (lambda (octets offset) (- 1 (row-dot-product query octets offset))))
+    (let ((query (kernel-query query)))
+      (lambda (octets offset) (- 1 (row-dot-product query octets offset)))))
   (:method ((space (eql :cosine)) query)
     (let ((query-norm (sqrt (reduce #'+ (map 'vector (lambda (x) (expt (coerce x 'double-float) 2))
-                                             query)))))
+                                             query))))
+          (query (kernel-query query)))
       (lambda (octets offset)
         (let ((norms (* query-norm (sqrt (row-squared-norm query octets offset)))))
           (if (zerop norms)

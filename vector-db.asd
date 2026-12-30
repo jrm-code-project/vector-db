@@ -5,7 +5,7 @@
   :author "Joe Marshall <eval.apply@gmail.com>"
   :license "MIT"
   :depends-on ("alexandria" "cl-json" "cl-ppcre" "fold" "named-let" "uiop"
-               (:feature :x86-64 (:require "sb-simd")))
+               (:feature (:and :x86-64 (:not :djos)) (:require "sb-simd")))
   :in-order-to ((test-op (test-op "vector-db/tests")))
   :components
   ((:module "src"

@@ -2,7 +2,7 @@
 
 A persistent vector database in Common Lisp. It needs no server: a store is a directory of files, which any number of
 threads and processes can use at once. A query compares every vector, so its result is exact. It was factored out of
-[chatbot](https://github.com/jrm-code-project/chatbot). It requires SBCL.
+[chatbot](https://github.com/jrm-code-project/chatbot). It requires SBCL, or DJOS.
 
 ```commonlisp
 (asdf:load-system "vector-db")
