@@ -91,14 +91,79 @@ NIL denotes no restriction."
                           (t (compile-metadata-condition key condition)))))
                 (filter-entries where)))))
 
+(defun contains-substring? (document substring)
+  "Returns true when SUBSTRING occurs in DOCUMENT. SEARCH would do, but it determines the type of the
+string anew for every character. This has a loop for each type that documents in a store have."
+  (declare (type string document)
+           (type (simple-array character (*)) substring))
+  (macrolet ((contains? (type)
+               `(cl:let ((document document)
+                         (first-character (schar substring 0))
+                         (size (length substring)))
+                  (declare (type ,type document)
+                           (optimize (speed 3) (safety 0)))
+                  (flet ((match? (start)
+                           (declare (type fixnum start))
+                           (let next ((index 1))
+                             (declare (type fixnum index))
+                             (cond ((>= index size) t)
+                                   ((char= (schar document (the fixnum (+ start index)))
+                                           (schar substring index))
+                                    (next (1+ index)))
+                                   (t nil)))))
+                    (cl:let ((end (- (length document) size)))
+                      (declare (type fixnum end))
+                      (let next ((start 0))
+                        (declare (type fixnum start))
+                        (cond ((> start end) nil)
+                              ((and (char= (schar document start) first-character) (match? start)) t)
+                              (t (next (1+ start))))))))))
+    (cond ((zerop (length substring)) t)
+          ((typep document 'simple-base-string) (contains? simple-base-string))
+          ((typep document '(simple-array character (*))) (contains? (simple-array character (*))))
+          (t (and (search substring document) t)))))
+
+(defun substring-predicate (substring)
+  "Returns the predicate on a document that is true when it contains SUBSTRING."
+  (rcurry #'contains-substring? (coerce substring '(simple-array character (*)))))
+
+(defun required-substring (parse-tree)
+  "Returns the longest string that PARSE-TREE, a regular expression as CL-PPCRE parses it, evidently
+requires of whatever it matches, or NIL when none is evident."
+  (let ((literals (mapcar #'string
+                          (remove-if-not (lambda (part) (typep part '(or string character)))
+                                         (cond ((atom parse-tree) (list parse-tree))
+                                               ((eq (first parse-tree) :sequence) (rest parse-tree))
+                                               (t '()))))))
+    (and literals
+         (not (member :case-insensitive-p (flatten parse-tree)))
+         (fold-left (lambda (longest literal)
+                      (if (> (length literal) (length longest)) literal longest))
+                    (first literals)
+                    (rest literals)))))
+
+(defun regex-predicate (regex)
+  "Returns the predicate on a document that is true when the regular expression REGEX matches some
+of it. Documents without a string that REGEX requires are ruled out first, as CL-PPCRE is much slower
+than CONTAINS-SUBSTRING?."
+  (let* ((parse-tree (cl-ppcre:parse-string regex))
+         (substring (required-substring parse-tree))
+         (scanner (cl-ppcre:create-scanner regex)))
+    (cond ((null substring) (lambda (document) (and (cl-ppcre:scan scanner document) t)))
+          ((atom parse-tree) (substring-predicate substring))
+          (t (every-predicate (list (substring-predicate substring)
+                                    (lambda (document) (cl-ppcre:scan scanner document))))))))
+
 (defun compile-document-operator (operator operand)
   "Returns the predicate on a document string that OPERATOR and OPERAND denote."
   (flet ((operator? (name) (string= operator name)))
-    (cond ((operator? "$contains") (lambda (document) (search operand document)))
-          ((operator? "$not_contains") (lambda (document) (not (search operand document))))
-          ((operator? "$regex") (curry #'cl-ppcre:scan (cl-ppcre:create-scanner operand)))
-          ((operator? "$not_regex")
-           (complement (curry #'cl-ppcre:scan (cl-ppcre:create-scanner operand))))
+    (when (and (some #'operator? '("$contains" "$not_contains" "$regex" "$not_regex"))
+               (not (stringp operand)))
+      (signal-vector-store-error "~A needs a string, not ~S." operator operand))
+    (cond ((operator? "$contains") (substring-predicate operand))
+          ((operator? "$not_contains") (complement (substring-predicate operand)))
+          ((operator? "$regex") (regex-predicate operand))
+          ((operator? "$not_regex") (complement (regex-predicate operand)))
           ((operator? "$and")
            (every-predicate (mapcar #'compile-document-filter
                                     (filter-operand-list operator operand))))

@@ -439,6 +439,53 @@ Filters, ids and rewriting treat both alike."
     (fiveam:is (not (matches? '(("$and" . ((("$contains" . "Lisp")) (("$contains" . "x"))))))))
     (fiveam:is (not (funcall (compile-document-filter '(("$contains" . "x"))) nil)))))
 
+(fiveam:test test-contains-substring
+  "CONTAINS-SUBSTRING? agrees with SEARCH, whatever the types of the strings."
+  (let ((texts (append '("" "a" "b" "aab" "aaab" "abab" "abac" "ababac" "abababac" "bbbbbbba")
+                       (list (format nil "ab~Cab" (code-char #xE9))
+                             (format nil "~Cc" (code-char #x1F600))))))
+    (flet ((representations (text)
+             (append (list (coerce text '(simple-array character (*)))
+                           (make-array (length text) :element-type 'character :adjustable t
+                                                     :fill-pointer t :initial-contents text))
+                     (and (every (rcurry #'typep 'base-char) text)
+                          (list (coerce text 'simple-base-string))))))
+      (fiveam:is
+       (every (lambda (document)
+                (every (lambda (substring)
+                         (every (lambda (document)
+                                  (every (lambda (substring)
+                                           (eq (and (search substring document) t)
+                                               (funcall (substring-predicate substring) document)))
+                                         (representations substring)))
+                                (representations document)))
+                       texts))
+              texts)))))
+
+(fiveam:test test-regex-predicate
+  "Looking for a required string first does not change what a regular expression matches."
+  (let ((documents (list "" "abc" "ABC" "xabcx" "ab" "abd" "abbbd" "a c" "a.c" "foobar" "FOObar" "fooBAR"
+                         "foo bar" "cd" "abcd" "acd" "foofoo" (format nil "foo~%bar"))))
+    (mapc (lambda (entry)
+            (destructuring-bind (regex . substring) entry
+              (fiveam:is (equal substring (required-substring (cl-ppcre:parse-string regex))) regex)
+              (let ((predicate (regex-predicate regex)))
+                (fiveam:is (every (lambda (document)
+                                    (eq (and (cl-ppcre:scan regex document) t)
+                                        (and (funcall predicate document) t)))
+                                  documents)
+                           regex))))
+          '(("abc" . "abc") ("a\\.c" . "a.c") ("ab+d" . "a") ("foo\\s*bar" . "foo")
+            ("ab{0}cd" . "cd") ("a(b|c)?d" . "a") ("^foo.bar$" . "foo") ("(?!foo)bar" . "bar")
+            ("(?s)foo.bar" . "foo") ("(?x) a b c" . "abc")
+            ("(?i)abc" . nil) ("foo(?i)bar" . nil) ("(?i:foo)bar" . nil) ("(a(?i)b)c" . nil)
+            ("ab|cd" . nil) ("(foo)\\1" . nil) ("x*" . nil) ("" . nil))))
+  (flet ((matches? (filter) (and (funcall (compile-document-filter filter) "Common Lisp") t)))
+    (fiveam:is (matches? '(("$not_regex" . "Python"))))
+    (fiveam:is (not (matches? '(("$not_regex" . "L.sp")))))
+    (fiveam:is (not (matches? '(("$not_contains" . "Lisp")))))
+    (fiveam:signals vector-store-error (matches? '(("$contains" . 5))))))
+
 (fiveam:test test-import-vector-store
   "An import copies everything, and repeating it copies only what is new."
   (with-test-vector-store (source)
