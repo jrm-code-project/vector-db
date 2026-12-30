@@ -29,6 +29,9 @@
 (defconstant +vector-log-header-size+ 32
   "The number of octets in the header of records.log.")
 
+(defconstant +vector-log-chunk-octets+ (* 1024 1024)
+  "The number of octets of records.log to parse at a time, unless one entry is longer.")
+
 (defconstant +vector-scan-buffer-octets+ (* 1024 1024)
   "The approximate number of octets of vectors.f32 that a scan reads at a time.")
 
@@ -112,6 +115,44 @@ No write holds the lock for anything near this long.")
         (signal-vector-store-error "~A is shorter than its header says." path)))
     octets))
 
+(defun complete-forms-end (octets)
+  "Returns the index in OCTETS, the start of what STORE-FORMS->OCTETS makes, after the last complete
+s-expression, or 0 when there is none. Each ends with a newline, and the only other newlines are
+inside strings. No octet of a multibyte UTF-8 character looks like one of the ASCII delimiters."
+  (declare (type (simple-array (unsigned-byte 8) (*)) octets)
+           (optimize (speed 3)))
+  (let ((size (length octets))
+        (backslash (char-code #\\))
+        (quotation-mark (char-code #\"))
+        (newline (char-code #\Newline)))
+    (let next ((index 0) (in-string? nil) (end 0))
+      (declare (type (unsigned-byte 62) index end))
+      (if (>= index size)
+          end
+          (let ((octet (aref octets index)))
+            (cond ((= octet backslash) (next (+ index 2) in-string? end))
+                  ((= octet quotation-mark) (next (1+ index) (not in-string?) end))
+                  ((and (= octet newline) (not in-string?)) (next (1+ index) nil (1+ index)))
+                  (t (next (1+ index) in-string? end))))))))
+
+(defun map-log-chunks (receiver path start end &key (chunk-octets +vector-log-chunk-octets+))
+  "Calls RECEIVER on successive chunks of the file PATH from START to END, which delimit complete
+s-expressions: on the list of the s-expressions in the chunk and the position where the chunk ends.
+A chunk has at most CHUNK-OCTETS octets, or as many as a longer s-expression needs. Decoding a whole
+log at once would take several times its size in memory."
+  (let next ((position start) (size chunk-octets))
+    (when (< position end)
+      (let* ((last? (<= (- end position) size))
+             (octets (read-octet-range path position (if last? end (+ position size))))
+             (used (if last? (length octets) (complete-forms-end octets))))
+        (if (zerop used)
+            (next position (* 2 size))
+            (let ((forms '()))
+              (map-store-forms (lambda (form) (push form forms))
+                               (if last? octets (subseq octets 0 used)))
+              (funcall receiver (nreverse forms) (+ position used))
+              (next (+ position used) chunk-octets)))))))
+
 (defun write-octet-range! (path start octets)
   "Overwrites the file PATH with OCTETS from START on, creating it if need be."
   (with-open-file (stream path :direction :io :element-type '(unsigned-byte 8)
@@ -166,18 +207,18 @@ format was the chatbot's first, and its stores are read by the name they were wr
 
 (defun refresh-collection! (collection)
   "Applies what has been committed to the log of COLLECTION since it was last read. Returns
-COLLECTION."
-  (let* ((path (collection-file collection "records.log"))
-         (committed (read-vector-log-length path))
-         (loaded (get-loaded-octets collection)))
-    (when (> committed loaded)
-      (let ((entries '()))
-        (map-store-forms (lambda (entry) (push entry entries))
-                         (read-octet-range path loaded committed))
-        ;; A timeout must not leave some of the entries applied: they would be applied again.
-        (sb-sys:without-interrupts
-          (mapc (curry #'apply-log-entry! collection) (nreverse entries))
-          (setf (get-loaded-octets collection) committed))))
+COLLECTION. If that fails midway, the image reflects a shorter part of the log, and the next call
+goes on from there."
+  (let ((path (collection-file collection "records.log")))
+    (map-log-chunks (lambda (entries end)
+                      ;; A timeout must not leave some of the entries applied: they would be
+                      ;; applied again.
+                      (sb-sys:without-interrupts
+                        (mapc (curry #'apply-log-entry! collection) entries)
+                        (setf (get-loaded-octets collection) end)))
+                    path
+                    (get-loaded-octets collection)
+                    (read-vector-log-length path))
     collection))
 
 (defun load-collection! (store definition-path)

@@ -187,6 +187,45 @@
                                      (store-get (reopen-vector-store store) id
                                                 :ids '("d") :include '("embeddings")))))))))
 
+(fiveam:test test-map-log-chunks
+  "However small the chunks, a log yields the same entries, and each chunk ends between two."
+  (with-test-vector-store (store)
+    (let* ((id (add-test-records store))
+           (path (merge-pathnames (format nil "~A/records.log" id) (get-directory store)))
+           (end (read-vector-log-length path)))
+      (flet ((chunks (chunk-octets start)
+               (let ((chunks '()))
+                 (map-log-chunks (lambda (entries end) (push (cons end entries) chunks))
+                                 path start end :chunk-octets chunk-octets)
+                 (nreverse chunks))))
+        (let ((entries (rest (first (chunks end +vector-log-header-size+)))))
+          (fiveam:is (= 4 (length entries)))
+          (fiveam:is (every (lambda (chunk-octets)
+                              (let ((chunks (chunks chunk-octets +vector-log-header-size+)))
+                                (and (equal entries (mapcan (compose #'copy-list #'rest) chunks))
+                                     (= end (first (lastcar chunks))))))
+                            (iota end :start 1)))
+          ;; Reading can resume where any chunk ended.
+          (fiveam:is (every (lambda (chunk)
+                              (equal (rest (member (lastcar chunk) entries :test #'equal))
+                                     (mapcan (compose #'copy-list #'rest) (chunks 1 (first chunk)))))
+                            (chunks 1 +vector-log-header-size+))))))))
+
+(fiveam:test test-vector-store-reads-long-logs
+  "A log of several chunks, one entry of which is longer than a chunk, reads back the same."
+  (with-test-vector-store (store)
+    (let* ((id (response-id (ensure-collection store "long")))
+           (names (mapcar #'princ-to-string (iota 40)))
+           (documents (mapcar (lambda (n)
+                                (make-string (if (= n 20) (* 2 +vector-log-chunk-octets+) 60000)
+                                             :initial-element (code-char (+ #xE0 n))))
+                              (iota 40))))
+      (store-add store id names :documents documents
+                                :embeddings (mapcar #'list (iota 40)))
+      (let ((records (store-get (reopen-vector-store store) id)))
+        (fiveam:is (equal names (cdr (assoc :ids records))))
+        (fiveam:is (every #'string= documents (cdr (assoc :documents records))))))))
+
 (fiveam:test test-vector-store-scans-across-buffers
   "A scan longer than its buffer, with gaps, finds every row."
   (with-test-vector-store (store)
