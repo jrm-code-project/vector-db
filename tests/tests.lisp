@@ -252,6 +252,33 @@ of equally near records those added first."
                          (cdr (assoc :embeddings (store-get store id :ids '("b" "c")
                                                                      :include '("embeddings")))))))))
 
+(fiveam:test test-vector-store-image-matches-files
+  "After every write, the writer's image, that of another open store and a fresh one agree, and
+nothing in them is shared with the caller."
+  (with-test-vector-store (store)
+    (let* ((id (add-test-records store))
+           (other (reopen-vector-store store))
+           (document (map '(simple-array character (*)) #'identity "Delta")))
+      (flet ((contents (store)
+               (store-get store id :include '("documents" "metadatas" "embeddings")))
+             (loaded-octets (store) (get-loaded-octets (find-store-collection store id))))
+        (flet ((agree? ()
+                 (let ((fresh (reopen-vector-store store)))
+                   (and (equalp (contents store) (contents fresh))
+                        (equalp (contents other) (contents fresh))
+                        (= (loaded-octets store) (loaded-octets other) (loaded-octets fresh))))))
+          (store-add store id '("d") :embeddings '((4.0 4.0)) :documents (list document)
+                                     :metadatas '(((:ratio . 1/3) (:none . nil))))
+          (setf (char document 0) #\X)
+          (fiveam:is (agree?))
+          (fiveam:is (equal '("Delta") (cdr (assoc :documents (store-get store id :ids '("d"))))))
+          (store-delete other id :ids '("a" "d"))
+          (fiveam:is (agree?))
+          (store-add store id '("a") :embeddings '((8.0 8.0)))
+          (store-add other id '("e") :embeddings '((9.0 9.0)))
+          (fiveam:is (agree?))
+          (fiveam:is (equal '("b" "c" "a" "e") (cdr (assoc :ids (contents store))))))))))
+
 (fiveam:test test-vector-store-ignores-uncommitted-tail
   "What a writer left behind when it died before committing is neither read nor in the way."
   (with-test-vector-store (store)

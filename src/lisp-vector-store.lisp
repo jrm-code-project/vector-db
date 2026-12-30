@@ -153,13 +153,23 @@ log at once would take several times its size in memory."
               (funcall receiver (nreverse forms) (+ position used))
               (next (+ position used) chunk-octets)))))))
 
-(defun write-octet-range! (path start octets)
-  "Overwrites the file PATH with OCTETS from START on, creating it if need be."
+(defun write-octet-ranges! (path ranges)
+  "Overwrites parts of the file PATH, creating it if need be. RANGES is a list of lists of a position
+and the octets to write there. Each is handed to the operating system before the next is written.
+They share one stream because Windows can take several milliseconds to open a file that was just
+written to."
   (with-open-file (stream path :direction :io :element-type '(unsigned-byte 8)
                                :if-exists :overwrite :if-does-not-exist :create)
-    (file-position stream start)
-    (write-sequence octets stream)
-    (finish-output stream)))
+    (mapc (lambda (range)
+            (destructuring-bind (start octets) range
+              (file-position stream start)
+              (write-sequence octets stream)
+              (finish-output stream)))
+          ranges)))
+
+(defun write-octet-range! (path start octets)
+  "Overwrites the file PATH with OCTETS from START on, creating it if need be."
+  (write-octet-ranges! path (list (list start octets))))
 
 (defun vector-log-header (committed-octets)
   "Returns the octets of a records.log header giving COMMITTED-OCTETS as the committed length. The
@@ -205,17 +215,20 @@ format was the chatbot's first, and its stores are read by the name they were wr
               (add-row! collection id document metadata)))
       (:delete (delete-row! collection (first arguments))))))
 
+(defun apply-log-entries! (collection entries end)
+  "Brings the image of COLLECTION up to date with ENTRIES, the part of its log that ends at END and
+starts where the image left off."
+  ;; A timeout must not leave some of the entries applied: they would be applied again.
+  (sb-sys:without-interrupts
+    (mapc (curry #'apply-log-entry! collection) entries)
+    (setf (get-loaded-octets collection) end)))
+
 (defun refresh-collection! (collection)
   "Applies what has been committed to the log of COLLECTION since it was last read. Returns
 COLLECTION. If that fails midway, the image reflects a shorter part of the log, and the next call
 goes on from there."
   (let ((path (collection-file collection "records.log")))
-    (map-log-chunks (lambda (entries end)
-                      ;; A timeout must not leave some of the entries applied: they would be
-                      ;; applied again.
-                      (sb-sys:without-interrupts
-                        (mapc (curry #'apply-log-entry! collection) entries)
-                        (setf (get-loaded-octets collection) end)))
+    (map-log-chunks (curry #'apply-log-entries! collection)
                     path
                     (get-loaded-octets collection)
                     (read-vector-log-length path))
@@ -620,16 +633,23 @@ The vectors are read once for all the queries."
 (defun commit-to-collection! (collection entries embeddings)
   "Appends the log ENTRIES to COLLECTION, along with EMBEDDINGS, one per :ADD entry among them. The
 caller holds the store's write lock and has refreshed COLLECTION."
-  (let ((log-path (collection-file collection "records.log"))
-        (committed (get-loaded-octets collection))
-        (octets (store-forms->octets entries)))
+  (let* ((start (get-loaded-octets collection))
+         (octets (store-forms->octets entries))
+         (end (+ start (length octets)))
+         (written '()))
+    ;; The image gets the entries as another process would read them, sharing nothing with the
+    ;; caller's. They are read first, so that what cannot be read back is not committed.
+    (map-store-forms (lambda (entry) (push entry written)) octets)
     (when embeddings
       (write-octet-range! (collection-file collection "vectors.f32")
                           (* 4 (length (first embeddings)) (length (get-rows collection)))
                           (embeddings->octets embeddings)))
-    (write-octet-range! log-path committed octets)
-    (write-octet-range! log-path 0 (vector-log-header (+ committed (length octets))))
-    (refresh-collection! collection)))
+    ;; The header commits the entries, so it comes last.
+    (write-octet-ranges! (collection-file collection "records.log")
+                         (list (list start octets)
+                               (list 0 (vector-log-header end))))
+    (apply-log-entries! collection (nreverse written) end)
+    collection))
 
 (defun check-embeddings (collection embeddings)
   "Signals an error unless all EMBEDDINGS have the same length, which is COLLECTION's dimension if it

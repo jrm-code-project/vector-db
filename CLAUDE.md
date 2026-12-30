@@ -36,7 +36,7 @@ Everything, tests included, is in the package `VECTOR-DB`. New files must be add
 
 - `records.log` is append-only, and the Nth `:add` entry owns row N of `vectors.f32`. Deleting only appends `:delete` and leaves a `NIL` in the in-memory `rows`; rows are never reused or compacted.
 - Commit order is vectors, then log entries, then the header with the new committed length. The header is what makes a write visible, so it must stay last. Anything past the committed length is garbage from a dead writer and gets overwritten.
-- Memory is a cache of the log. Writers do not update it directly: `commit-to-collection!` writes the files, then `refresh-collection!` replays the new entries, the same path by which other processes' writes arrive.
+- Memory is a cache of the log. `refresh-collection!` replays what others have committed. `commit-to-collection!` replays its own entries from the octets it wrote, not from the caller's objects, so the image is what any other process would read. Both go through `apply-log-entries!`.
 - Protocol methods do their work inside `call-with-store-read` (the store's mutex) or `call-with-store-write` (the mutex plus the cross-process `store.lock`). The mutex is not recursive, so code inside must call the internal functions, not `store-*`. `store-add` computes embeddings before taking the lock, because they may be slow and a lock older than `*vector-store-stale-lock-age*` is taken to be abandoned.
 - Embeddings stay on disk. `map-record-rows` scans them through a reused buffer and requires its records in row order.
 - The header says `chatbot-vectors-1` on purpose: existing stores must stay readable.
