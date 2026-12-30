@@ -563,38 +563,57 @@ list parallel to RECORDS. Fields that INCLUDE, a list of strings, does not name 
                  (mapcar (compose #'metadata->response #'vector-record/metadata) records))
             (and (included? "embeddings") (read-record-embeddings collection records)))))
 
-(defun score-records (collection candidates queries)
-  "Returns, for each of the embeddings QUERIES, a vector of its distances from CANDIDATES, which are
-in order of their rows. The vectors are read once for all the queries."
-  (let ((space (metadata-space (get-metadata collection)))
-        (count (length candidates))
-        (position 0))
-    (declare (type (unsigned-byte 32) position))
-    (let ((distances (mapcar (curry #'space-distance-function space) queries))
-          (scores (mapcar (lambda (query)
-                            (declare (ignore query))
-                            (make-array count :element-type 'single-float))
-                          queries)))
-      (map-record-rows (lambda (record octets offset)
-                         (declare (ignore record))
-                         (mapc (lambda (distance query-scores)
-                                 (declare (type function distance)
-                                          (type embedding-vector query-scores))
-                                 (setf (aref query-scores position)
-                                       (coerce (funcall distance octets offset) 'single-float)))
-                               distances scores)
-                         (incf position))
-                       collection candidates)
-      scores)))
+(defstruct (nearest-set (:conc-name nearest-set/))
+  "The records nearest to one query among those a scan has offered so far, and perhaps some others:
+it is sorted and cut back to LIMIT records only when it has grown to twice that."
+  (limit 0 :type (unsigned-byte 32) :read-only t)
+  (pairs '() :type list)                ; of a distance and a record, the latest first
+  (count 0 :type (unsigned-byte 32))
+  ;; The distance that a record must be below to matter, once LIMIT others are known.
+  (cutoff nil :type (or null single-float)))
+
+(defun trim-nearest-set! (nearest)
+  "Cuts NEAREST back to its limit. Returns its pairs of a distance and a record, nearest first, and
+the one offered first when two are equally near."
+  (let* ((limit (nearest-set/limit nearest))
+         (sorted (stable-sort (reverse (nearest-set/pairs nearest)) #'< :key #'car))
+         (full? (>= (nearest-set/count nearest) limit))
+         (kept (if full? (subseq sorted 0 limit) sorted)))
+    (setf (nearest-set/pairs nearest) (reverse kept))
+    (when (and full? kept)
+      (setf (nearest-set/count nearest) limit
+            (nearest-set/cutoff nearest) (car (lastcar kept))))
+    kept))
+
+(defun offer-record! (nearest distance record)
+  "Adds RECORD, which is at DISTANCE from the query, to NEAREST, unless enough others are as near."
+  (declare (type single-float distance))
+  (let ((cutoff (nearest-set/cutoff nearest)))
+    (when (or (null cutoff) (< distance cutoff))
+      (push (cons distance record) (nearest-set/pairs nearest))
+      (when (>= (incf (nearest-set/count nearest)) (max 64 (* 2 (nearest-set/limit nearest))))
+        (trim-nearest-set! nearest)))))
 
 (defun nearest-records (collection candidates queries limit)
   "Returns, for each of the embeddings QUERIES, a list of the LIMIT records among CANDIDATES, which
-are in order of their rows, that are nearest to it: pairs of a distance and a record, nearest first."
-  (mapcar (lambda (query-scores)
-            (declare (type embedding-vector query-scores) (type list candidates))
-            (let ((scored (stable-sort (map 'list #'cons query-scores candidates) #'< :key #'car)))
-              (subseq scored 0 (min limit (length scored)))))
-          (score-records collection candidates queries)))
+are in order of their rows, that are nearest to it: pairs of a distance and a record, nearest first.
+The vectors are read once for all the queries."
+  (let* ((space (metadata-space (get-metadata collection)))
+         (distances (mapcar (curry #'space-distance-function space) queries))
+         (limit (min limit (length candidates)))
+         (nearest-sets (mapcar (lambda (query)
+                                 (declare (ignore query))
+                                 (make-nearest-set :limit limit))
+                               queries)))
+    (map-record-rows (lambda (record octets offset)
+                       (mapc (lambda (distance nearest)
+                               (declare (type function distance))
+                               (offer-record! nearest
+                                              (coerce (funcall distance octets offset) 'single-float)
+                                              record))
+                             distances nearest-sets))
+                     collection candidates)
+    (mapcar #'trim-nearest-set! nearest-sets)))
 
 ;;; --- Appending ---
 

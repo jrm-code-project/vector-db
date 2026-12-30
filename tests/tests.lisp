@@ -121,6 +121,34 @@
                                       fields)))))
               '("l2" "cosine" "ip"))))))
 
+(fiveam:test test-vector-store-query-limits
+  "Whatever the limit and the order of the rows, a query returns what sorting all of them would, and
+of equally near records those added first."
+  (with-test-vector-store (store)
+    (let ((count 500))
+      (mapc (lambda (name position)
+              (let* ((id (response-id (ensure-collection store name)))
+                     (records (mapcar (lambda (n) (cons (funcall position n) (princ-to-string n)))
+                                      (iota count)))
+                     (sorted (stable-sort (copy-list records) #'< :key #'car)))
+                (store-add store id (mapcar #'cdr records)
+                           :embeddings (mapcar (compose #'list #'car) records))
+                (fiveam:is
+                 (every (lambda (limit)
+                          (let ((response (store-query store id '((0.0)) :n-results limit))
+                                (expected (subseq sorted 0 (min limit count))))
+                            (and (equal (mapcar #'cdr expected)
+                                        (first (cdr (assoc :ids response))))
+                                 (every (lambda (pair distance) (= (expt (car pair) 2) distance))
+                                        expected (first (cdr (assoc :distances response)))))))
+                        '(1 2 10 31 32 33 63 64 65 249 250 251 499 500 501 100000)))))
+            '("ascending" "descending" "scattered" "tied" "equal")
+            (list #'identity
+                  (lambda (n) (- count n))
+                  (lambda (n) (mod (* n 211) 503))
+                  (lambda (n) (mod (* n 7) 5))
+                  (constantly 1))))))
+
 (fiveam:test test-vector-store-query-of-empty-collection
   "Querying a collection without records gives no results and no error."
   (with-test-vector-store (store)
